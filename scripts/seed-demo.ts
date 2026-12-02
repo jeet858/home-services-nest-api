@@ -5,24 +5,26 @@
  *   npm run seed:demo          # (re)create the demo data
  *   npm run seed:demo:clean    # remove it
  *
- * Images are downloaded from Unsplash and uploaded to the Supabase bucket under seed/.
+ * Images are downloaded from Unsplash and uploaded to S3 in the normal layout
+ * (services/<service>/[<subservice>/], profiles/<name>-<id8>/photo/).
  * No users are created: bookings go to the first existing client and providers are
  * created by the first existing admin. Safe to re-run: previous demo rows are replaced.
  */
 import 'dotenv/config';
+import { randomUUID } from 'node:crypto';
+import { DeleteObjectsCommand, ListObjectsV2Command, PutObjectCommand } from '@aws-sdk/client-s3';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '../src/generated/prisma/client';
-import { STORAGE_BUCKET, supabase } from '../src/storage/storage.client';
+import { profileKey, serviceCoverKey, slugify, subserviceImageKey } from '../src/storage/paths';
+import { BUCKET, publicUrl, s3 } from '../src/storage/storage.client';
 import { COUPONS } from './seed-coupons';
 
 const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) });
 
-const SEED_PREFIX = 'seed';
 const SEED_NOTE = '[seed]';
 const PROVIDER_EMAIL_DOMAIN = '@subidha.test';
 const DAY = 24 * 60 * 60 * 1000;
 const daysFromNow = (days: number) => new Date(Date.now() + days * DAY);
-const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
 const unsplash = (id: string) => `https://images.unsplash.com/photo-${id}?w=800&q=80&fm=jpg&fit=crop`;
 
 type SubSeed = { name: string; description: string; process: string; image: string; originalPrice: number; discountedPrice: number; duration: string };
@@ -126,18 +128,22 @@ const PROVIDERS = [
   { name: 'Vikram Singh', phoneNumber: '9000010006', photo: '1506794778202-cad84cf45f1d', services: ['Home Cleaning', 'Plumbing'], experience: 18, experienceUnit: 'months' as const, qualification: '12th Pass', status: 'verification_pending' as const },
   { name: 'Anjali Sen', phoneNumber: '9000010007', photo: '1534528741775-53994a69daeb', services: ['Salon at Home'], experience: 2, qualification: 'Diploma in Cosmetology', status: 'pending' as const },
   { name: 'Karan Mehta', phoneNumber: '9000010008', photo: '1519085360753-af0119f7cbe7', services: ['Electrical'], experience: 5, qualification: 'ITI Electrician', status: 'inactive' as const },
+  // Test login: pair with TEST_OTP_PHONES=9999999999 and TEST_OTP_CODE=0000 for a fixed OTP.
+  { name: 'Test Partner', phoneNumber: '9999999999', photo: '1507003211169-0a1dd7228f2d', services: ['Home Cleaning', 'Plumbing', 'Electrical', 'Appliance Repair'], experience: 5, qualification: 'ITI Electrician', status: 'active' as const },
 ];
 
-/** Downloads an Unsplash photo and stores it in the bucket; returns the public URL. */
-async function uploadImage(photoId: string, folder: string, name: string) {
+// Created only when the database has no admin / client yet (e.g. a fresh database).
+const DEMO_ADMIN = { name: 'Demo Admin', email: 'admin@subidha.test', phoneNumber: '9000000000', password: 'Admin@1234', role: 'admin' as const };
+const DEMO_CLIENT = { name: 'Demo Client', phoneNumber: '9000000001', password: 'Not Required', role: 'client' as const };
+
+/** Downloads an Unsplash photo and stores it in S3 under `key`; returns the public URL. */
+async function uploadImage(photoId: string, key: string) {
   const res = await fetch(unsplash(photoId));
   if (!res.ok) throw new Error(`Failed to download image ${photoId}: ${res.status}`);
-  const key = `${SEED_PREFIX}/${folder}/${slugify(name)}.jpg`;
-  const { error } = await supabase()
-    .storage.from(STORAGE_BUCKET)
-    .upload(key, Buffer.from(await res.arrayBuffer()), { contentType: 'image/jpeg', upsert: true });
-  if (error) throw error;
-  return supabase().storage.from(STORAGE_BUCKET).getPublicUrl(key).data.publicUrl;
+  await s3().send(
+    new PutObjectCommand({ Bucket: BUCKET, Key: key, Body: Buffer.from(await res.arrayBuffer()), ContentType: 'image/jpeg' }),
+  );
+  return publicUrl(key);
 }
 
 async function clean() {
@@ -154,23 +160,39 @@ async function clean() {
   console.log(`Removed ${ratings.count} ratings, ${bookings.count} bookings, ${providers.count} providers, ${services.count} services`);
 }
 
+/** Removes the S3 folders of the seeded services and providers. */
 async function removeSeedImages() {
-  for (const folder of ['services', 'subservices', 'providers']) {
-    const prefix = `${SEED_PREFIX}/${folder}`;
-    const { data, error } = await supabase().storage.from(STORAGE_BUCKET).list(prefix, { limit: 1000 });
-    if (error) throw error;
-    if (data.length) {
-      const { error: removeError } = await supabase()
-        .storage.from(STORAGE_BUCKET)
-        .remove(data.map((f) => `${prefix}/${f.name}`));
-      if (removeError) throw removeError;
-    }
+  const prefixes = [
+    ...SERVICES.map((s) => `services/${slugify(s.name)}/`),
+    ...PROVIDERS.map((p) => `profiles/${slugify(p.name)}-`),
+  ];
+  let removed = 0;
+  for (const Prefix of prefixes) {
+    let ContinuationToken: string | undefined;
+    do {
+      const page = await s3().send(new ListObjectsV2Command({ Bucket: BUCKET, Prefix, ContinuationToken }));
+      const keys = (page.Contents ?? []).map((o) => ({ Key: o.Key! }));
+      if (keys.length) {
+        await s3().send(new DeleteObjectsCommand({ Bucket: BUCKET, Delete: { Objects: keys } }));
+        removed += keys.length;
+      }
+      ContinuationToken = page.NextContinuationToken;
+    } while (ContinuationToken);
   }
-  console.log('Removed seed images from storage');
+  console.log(`Removed ${removed} seed images from S3`);
 }
 
 async function seed() {
-  const admin = await prisma.user.findFirst({ where: { role: 'admin' }, orderBy: { createdAt: 'asc' } });
+  if (!(await prisma.user.findFirst({ where: { role: 'admin' } }))) {
+    await prisma.user.create({ data: DEMO_ADMIN });
+    console.log(`✓ created admin ${DEMO_ADMIN.email} / ${DEMO_ADMIN.password}`);
+  }
+  if (!(await prisma.user.findFirst({ where: { role: 'client' } }))) {
+    await prisma.user.create({ data: DEMO_CLIENT });
+    console.log(`✓ created client ${DEMO_CLIENT.phoneNumber}`);
+  }
+
+  const admin =await prisma.user.findFirst({ where: { role: 'admin' }, orderBy: { createdAt: 'asc' } });
   const client = await prisma.user.findFirst({
     where: { role: 'client' },
     orderBy: { createdAt: 'asc' },
@@ -180,13 +202,14 @@ async function seed() {
   if (!client) throw new Error('No client user found; log into the app once before seeding.');
 
   await clean();
+  await removeSeedImages();
 
   // Catalogue
   const subservicesByService = new Map<string, { id: string; name: string; discountedPrice: number }[]>();
   const serviceIds = new Map<string, string>();
   for (const { subservices, ...svc } of SERVICES) {
     const service = await prisma.service.create({
-      data: { ...svc, image: await uploadImage(svc.image, 'services', svc.name) },
+      data: { ...svc, image: await uploadImage(svc.image, serviceCoverKey(svc.name, 'image/jpeg')) },
     });
     serviceIds.set(service.name, service.id);
 
@@ -194,7 +217,7 @@ async function seed() {
     for (const sub of subservices) {
       subs.push(
         await prisma.subservice.create({
-          data: { ...sub, serviceId: service.id, image: await uploadImage(sub.image, 'subservices', sub.name) },
+          data: { ...sub, serviceId: service.id, image: await uploadImage(sub.image, subserviceImageKey(svc.name, sub.name, 'image/jpeg')) },
         }),
       );
     }
@@ -212,15 +235,19 @@ async function seed() {
   for (const [i, p] of PROVIDERS.entries()) {
     const subs = p.services.flatMap((s) => subservicesByService.get(s)!);
     const verified = p.status !== 'verification_pending';
+    // The photo lives under profiles/<name>-<id8>/, so the id is chosen before the row is created.
+    const id = randomUUID();
+    const photoKey = profileKey({ id, name: p.name }, 'photo', 'image/jpeg');
     providers.push(
       await prisma.serviceProvider.create({
         data: {
+          id,
           name: p.name,
           email: `${slugify(p.name).replace('-', '.')}${PROVIDER_EMAIL_DOMAIN}`,
           phoneNumber: p.phoneNumber,
           address: `${12 + i}, Park Street, Kolkata, West Bengal 700016`,
-          passportPhoto: await uploadImage(p.photo, 'providers', p.name),
-          passportPhotoS3Key: `${SEED_PREFIX}/providers/${slugify(p.name)}.jpg`,
+          passportPhoto: await uploadImage(p.photo, photoKey),
+          passportPhotoS3Key: photoKey,
           aadhaarVerified: verified,
           panVerified: verified,
           specializations: subs.map((s) => s.name),

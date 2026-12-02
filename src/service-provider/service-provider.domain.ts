@@ -83,7 +83,7 @@ const SCALARS: FieldSpec = {
   commission: 'number',
   notes: 'string',
 };
-// `s3Key` names kept for API/column compatibility; values are now Supabase object keys.
+// `s3Key` names kept for API/column compatibility; values are S3 object keys (Aadhaar/PAN `image` holds the private key too).
 const CARD: FieldSpec = { number: 'string', image: 'string', s3Key: 'string', verified: 'boolean' };
 const BANK: FieldSpec = { accountNumber: 'string', ifscCode: 'string', accountHolderName: 'string', bankName: 'string' };
 const CERT: FieldSpec = { name: 'string', issuingAuthority: 'string', issueDate: 'date', expiryDate: 'date', certificateNumber: 'string' };

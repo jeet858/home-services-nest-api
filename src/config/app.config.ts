@@ -9,11 +9,12 @@ const appConfig = {
   jwt_expiry: process.env.JWT_EXPIRY,
   brcrypt_salt_rounds: process.env.BCRYPT_SALT_ROUNDS,
   otp_expiry: process.env.OTP_EXPIRY,
-  // Supabase Storage (public bucket) for provider document images.
-  supabase: {
-    url: process.env.SUPABASE_URL,
-    serviceRoleKey: process.env.SUPABASE_SERVICE_ROLE_KEY,
-    bucket: process.env.SUPABASE_BUCKET,
+  // AWS S3 for all uploads. Credentials come from AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY or the EC2 role.
+  s3: {
+    region: process.env.AWS_REGION || 'ap-south-1',
+    bucket: process.env.AWS_S3_BUCKET as string,
+    // Optional CDN (e.g. CloudFront) in front of the public prefixes.
+    publicUrl: process.env.S3_PUBLIC_URL,
   },
   database_url: process.env.DATABASE_URL,
   // fix: services defaulted to appConfig.pagination.defaultLimit, which was undefined

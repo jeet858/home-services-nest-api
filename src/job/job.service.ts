@@ -22,6 +22,7 @@ import { Prisma } from '../generated/prisma/client';
 import { NotificationService } from '../notification/notification.service';
 import { PaymentService } from '../payment/payment.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { bookingPhotoKey } from '../storage/paths';
 import { StorageService } from '../storage/storage.service';
 
 export const JOB_INCLUDE = {
@@ -208,7 +209,9 @@ export class JobService {
     const b = await this.loadForProvider(bookingId, providerId);
     if (!files.length) throw new ValidationError('Add at least one photo');
     const field = kind === 'after' ? 'afterPhotos' : 'issuePhotos';
-    const uploaded = await Promise.all(files.map((f) => this.storage.uploadImage(f, `jobs/${field}`)));
+    const uploaded = await Promise.all(
+      files.map((f) => this.storage.uploadImage(f, bookingPhotoKey(b.id, kind === 'after' ? 'after' : 'issue', f.mimetype))),
+    );
     const urls = [...(b[field] ?? []), ...uploaded.map((u) => u.url)].slice(-6);
     await this.prisma.booking.update({ where: { id: b.id }, data: { [field]: urls } });
     return { [field]: urls };

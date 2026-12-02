@@ -6,6 +6,7 @@ import { money } from '../booking/quote.domain';
 import { Prisma } from '../generated/prisma/client';
 import { JOB_INCLUDE, JobService } from '../job/job.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { isPrivateSlot, profileDocKey, profileKey } from '../storage/paths';
 import { StorageService } from '../storage/storage.service';
 
 const DAYS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
@@ -166,25 +167,29 @@ export class PartnerService {
 
   async uploadDocument(providerId: string, body: any, file?: Express.Multer.File) {
     if (!file) throw new ValidationError('Attach the document image');
+    const owner = await this.prisma.serviceProvider.findUnique({ where: { id: providerId }, select: { id: true, name: true } });
+    if (!owner) throw new NotFoundError('Partner not found');
     // KYC slots the verification checklist reads; a new image always goes back to review.
+    // Files go under profiles/<name>-<id8>/. Aadhaar, PAN and documents are private: the S3 key is
+    // stored and the admin gets a signed URL on read. The photo is public.
     const type = String(body?.type ?? '');
     if (type === 'aadhaar' || type === 'pan' || type === 'photo') {
-      const uploaded = await this.storage.uploadImage(file, type === 'photo' ? 'passportPhoto' : `${type}Card`);
+      const uploaded = await this.storage.uploadImage(file, profileKey(owner, type, file.mimetype), { private: isPrivateSlot(type) });
       const number = typeof body?.number === 'string' ? body.number.replace(/\s/g, '').slice(0, 20) : undefined;
       const data =
         type === 'aadhaar'
-          ? { aadhaarImage: uploaded.url, aadhaarS3Key: uploaded.key, aadhaarVerified: false, ...(number ? { aadhaarNumber: number } : {}) }
+          ? { aadhaarImage: uploaded.key, aadhaarS3Key: uploaded.key, aadhaarVerified: false, ...(number ? { aadhaarNumber: number } : {}) }
           : type === 'pan'
-            ? { panImage: uploaded.url, panS3Key: uploaded.key, panVerified: false, ...(number ? { panNumber: number.toUpperCase() } : {}) }
+            ? { panImage: uploaded.key, panS3Key: uploaded.key, panVerified: false, ...(number ? { panNumber: number.toUpperCase() } : {}) }
             : { passportPhoto: uploaded.url, passportPhotoS3Key: uploaded.key };
       await this.prisma.serviceProvider.update({ where: { id: providerId }, data });
       return this.me(providerId);
     }
     const name = String(body?.name ?? '').trim().slice(0, 80);
     if (!name) throw new ValidationError('Document name is required');
-    const uploaded = await this.storage.uploadImage(file, 'documents');
+    const uploaded = await this.storage.uploadImage(file, profileDocKey(owner, name, file.mimetype), { private: true });
     await this.prisma.providerDocument.create({
-      data: { providerId, type: String(body?.type ?? 'certificate').slice(0, 40), name, url: uploaded.url, status: 'pending' },
+      data: { providerId, type: String(body?.type ?? 'certificate').slice(0, 40), name, url: uploaded.key, status: 'pending' },
     });
     return this.me(providerId);
   }

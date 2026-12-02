@@ -44,6 +44,7 @@ This folder is a port of `../home-services-API/src`. Routes, guards, route order
 - **Storage moved from S3 to Supabase Storage** (public bucket). Uploads now happen in `StorageService` after multer buffers the file in memory. Before, multer-s3 streamed them during parsing. The file filter, size limits, key layout and the `File upload failed: …` error are unchanged.
   - The `aadhaarS3Key`, `panS3Key` and `passportPhotoS3Key` columns and the `s3Key` request fields keep their names; they now hold Supabase object keys.
   - Image URLs copied over from Mongo still point at the old S3 bucket (`homeservice27`). Copy those files to Supabase and rewrite the URLs if you are retiring S3.
+- **Storage moved again, from Supabase to AWS S3**, with a per-owner key layout (`src/storage/paths.ts`). Aadhaar, PAN and partner documents are now private: the stored value is the S3 key and admin reads get signed URLs.
 
 ## Behaviour differences you may notice
 

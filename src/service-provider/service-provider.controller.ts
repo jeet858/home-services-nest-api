@@ -1,9 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import { Controller, Delete, Get, Post, Put, Req, Res, UseInterceptors } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { ConflictError, NotFoundError, ValidationError } from '../common/errors/app-errors';
 import { AdminOnly } from '../common/guards/admin-only.decorator';
 import { logger } from '../common/logger/logger';
 import { assertUuid } from '../common/utils/ids';
+import { isPrivateSlot, profileKey, type ProfileSlot } from '../storage/paths';
 import { StorageService } from '../storage/storage.service';
 import { UploadFieldsInterceptor } from '../storage/upload-fields.interceptor';
 import { aadhaarCardOf, bankDetailsOf, panCardOf, ratingOf } from './service-provider.domain';
@@ -37,25 +39,46 @@ export class ServiceProviderController {
   ) {}
 
   // Turns uploaded files into the aadhaarCard/panCard/passportPhoto fields (the form's card field holds the number).
-  private async applyUploads(req: Request, data: Record<string, any>) {
+  // Files go under profiles/<name>-<id8>/; Aadhaar/PAN are private, so their stored "image" is the S3 key.
+  // Returns the uploaded keys so a failed create can remove them.
+  private async applyUploads(req: Request, data: Record<string, any>, owner: { id: string; name?: string | null }) {
     const files = req.files as Record<string, Express.Multer.File[]> | undefined;
-    if (!files) return;
+    const keys: string[] = [];
+    if (!files) return keys;
+
+    const put = async (file: Express.Multer.File, slot: ProfileSlot) => {
+      const result = await this.storageService.uploadImage(file, profileKey(owner, slot, file.mimetype), { private: isPrivateSlot(slot) });
+      keys.push(result.key);
+      return result;
+    };
 
     if (files.aadhaarCardImage?.[0]) {
-      const aadhaarResult = await this.storageService.uploadImage(files.aadhaarCardImage[0], 'aadhaarCard');
-      data.aadhaarCard = { number: data.aadhaarCard, image: aadhaarResult.url, s3Key: aadhaarResult.key };
+      const { key } = await put(files.aadhaarCardImage[0], 'aadhaar');
+      data.aadhaarCard = { number: data.aadhaarCard, image: key, s3Key: key };
     }
 
     if (files.panCardImage?.[0]) {
-      const panResult = await this.storageService.uploadImage(files.panCardImage[0], 'panCard');
-      data.panCard = { number: data.panCard, image: panResult.url, s3Key: panResult.key };
+      const { key } = await put(files.panCardImage[0], 'pan');
+      data.panCard = { number: data.panCard, image: key, s3Key: key };
     }
 
     if (files.passportPhoto?.[0]) {
-      const passportResult = await this.storageService.uploadImage(files.passportPhoto[0], 'passportPhoto');
-      data.passportPhoto = passportResult.url;
-      data.passportPhotoS3Key = passportResult.key;
+      const { url, key } = await put(files.passportPhoto[0], 'photo');
+      data.passportPhoto = url;
+      data.passportPhotoS3Key = key;
     }
+    return keys;
+  }
+
+  /** KYC card and document images are private S3 keys; swap them for short-lived signed URLs. */
+  private async signed(p: any) {
+    const aadhaar = aadhaarCardOf(p);
+    const pan = panCardOf(p);
+    return {
+      aadhaarCard: { ...aadhaar, image: await this.storageService.resolve(aadhaar.image) },
+      panCard: { ...pan, image: await this.storageService.resolve(pan.image) },
+      documents: p.documents && (await Promise.all(p.documents.map(async (d: any) => ({ ...d, url: await this.storageService.resolve(d.url) })))),
+    };
   }
 
   @Post()
@@ -67,9 +90,12 @@ export class ServiceProviderController {
 
       logger.info('Creating service provider request', { adminId, providerName: providerData.name });
 
+      // Files are stored under the provider's folder, so its id is generated before the row exists.
+      const newId = randomUUID();
+      let uploadedKeys: string[] = [];
       if (req.files) {
         try {
-          await this.applyUploads(req, providerData);
+          uploadedKeys = await this.applyUploads(req, providerData, { id: newId, name: providerData.name });
           logger.info('Files processed successfully', {
             aadhaarCard: !!providerData.aadhaarCard?.image,
             panCard: !!providerData.panCard?.image,
@@ -81,7 +107,13 @@ export class ServiceProviderController {
         }
       }
 
-      const serviceProvider = await this.serviceProviderService.createServiceProvider(providerData, adminId);
+      const serviceProvider = await this.serviceProviderService
+        .createServiceProvider(providerData, adminId, newId)
+        .catch(async (error) => {
+          // Don't leave orphaned files behind when validation or the insert fails.
+          await Promise.allSettled(uploadedKeys.map((k) => this.storageService.deleteImage(k)));
+          throw error;
+        });
 
       logger.info('Service provider created successfully', { providerId: serviceProvider.id });
 
@@ -172,6 +204,7 @@ export class ServiceProviderController {
       assertUuid(providerId, 'service provider');
 
       const serviceProvider = await this.serviceProviderService.getServiceProvider(providerId);
+      const files = await this.signed(serviceProvider);
 
       logger.info('Service provider fetched successfully', { providerId });
 
@@ -195,10 +228,10 @@ export class ServiceProviderController {
             status: serviceProvider.status,
             rating: ratingOf(serviceProvider),
             availability: serviceProvider.availability,
-            aadhaarCard: aadhaarCardOf(serviceProvider),
-            panCard: panCardOf(serviceProvider),
+            aadhaarCard: files.aadhaarCard,
+            panCard: files.panCard,
             passportPhoto: serviceProvider.passportPhoto,
-            documents: serviceProvider.documents,
+            documents: files.documents,
             bankDetails: bankDetailsOf(serviceProvider),
             commission: serviceProvider.commission,
             createdBy: serviceProvider.createdBy,
@@ -229,7 +262,8 @@ export class ServiceProviderController {
 
       if (req.files) {
         try {
-          await this.applyUploads(req, updateData);
+          const owner = await this.serviceProviderService.getServiceProvider(providerId);
+          await this.applyUploads(req, updateData, { id: owner.id, name: updateData.name ?? owner.name });
           logger.info('Update files processed successfully', {
             aadhaarCard: !!updateData.aadhaarCard?.image,
             panCard: !!updateData.panCard?.image,
@@ -242,6 +276,7 @@ export class ServiceProviderController {
       }
 
       const updatedProvider = await this.serviceProviderService.updateServiceProvider(providerId, updateData, adminId);
+      const files = await this.signed(updatedProvider);
 
       logger.info('Service provider updated successfully', { providerId });
 
@@ -265,10 +300,10 @@ export class ServiceProviderController {
             status: updatedProvider.status,
             rating: ratingOf(updatedProvider),
             availability: updatedProvider.availability,
-            aadhaarCard: aadhaarCardOf(updatedProvider),
-            panCard: panCardOf(updatedProvider),
+            aadhaarCard: files.aadhaarCard,
+            panCard: files.panCard,
             passportPhoto: updatedProvider.passportPhoto,
-            documents: updatedProvider.documents,
+            documents: files.documents,
             bankDetails: bankDetailsOf(updatedProvider),
             commission: updatedProvider.commission,
             notes: updatedProvider.notes,
@@ -552,6 +587,6 @@ export class ServiceProviderController {
       req.body?.status,
       req.body?.reason,
     );
-    res.status(200).json({ success: true, data: { document } });
+    res.status(200).json({ success: true, data: { document: { ...document, url: await this.storageService.resolve(document.url) } } });
   }
 }

@@ -1,22 +1,24 @@
-import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import { S3Client } from '@aws-sdk/client-s3';
 import multer from 'multer';
 import appConfig from '../config/app.config';
 import { ValidationError } from '../common/errors/app-errors';
 
-let client: SupabaseClient | undefined;
+let client: S3Client | undefined;
 
-// Lazy so the app still boots without Supabase env (createClient throws on a missing URL).
-// Server-side client: the service role key bypasses RLS and there is no user session to persist.
-export function supabase(): SupabaseClient {
-  client ??= createClient(appConfig.supabase.url, appConfig.supabase.serviceRoleKey, {
-    auth: { persistSession: false, autoRefreshToken: false },
-  });
+// Lazy so the app boots without S3 env; credentials come from the SDK's default chain
+// (AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY locally, the instance role on EC2).
+export function s3(): S3Client {
+  client ??= new S3Client({ region: appConfig.s3.region });
   return client;
 }
 
-export const STORAGE_BUCKET = appConfig.supabase.bucket;
+export const BUCKET = appConfig.s3.bucket;
 
-// Files are buffered in memory and pushed to Supabase by StorageService (limits/filter as before).
+/** Public URL of an object under a public prefix (services/, bookings/, profiles/<x>/photo/). */
+export const publicUrl = (key: string) =>
+  `${(appConfig.s3.publicUrl || `https://${BUCKET}.s3.${appConfig.s3.region}.amazonaws.com`).replace(/\/$/, '')}/${key}`;
+
+// Files are buffered in memory and pushed to S3 by StorageService.
 export const upload = multer({
   storage: multer.memoryStorage(),
   limits: {

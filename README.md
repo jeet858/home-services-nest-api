@@ -1,11 +1,11 @@
 # Home Services API (NestJS + Prisma)
 
-A NestJS port of the Express API in `../home-services-API/src`, backed by PostgreSQL through Prisma 7, with provider images stored in Supabase Storage. See [PORTING_NOTES.md](PORTING_NOTES.md) for what changed and why.
+A NestJS port of the Express API in `../home-services-API/src`, backed by PostgreSQL through Prisma 7, with uploads stored in AWS S3. See [PORTING_NOTES.md](PORTING_NOTES.md) for what changed and why.
 
 ## Setup
 
 ```bash
-cp .env.example .env          # set DATABASE_URL, JWT_SECRET, SUPABASE_* ...
+cp .env.example .env          # set DATABASE_URL, JWT_SECRET, AWS_* (S3) ...
 npm install                   # also runs `prisma generate`
 npm run db:migrate            # apply prisma/migrations
 npm run build && npm start    # http://localhost:5000
@@ -13,12 +13,22 @@ npm run build && npm start    # http://localhost:5000
 
 For development, use `npm run start:dev` (watch mode). Use `npm run db:migrate:dev` to create a new migration after you edit `prisma/schema.prisma`; it also regenerates the client, which Prisma 7's `migrate dev` no longer does on its own.
 
-## Supabase Storage
+## File storage (AWS S3)
 
-1. In the Supabase dashboard, create a **public** bucket (default name `homeservice`, or set `SUPABASE_BUCKET`).
-2. Set `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`. The service role key is server-only; never ship it to a client.
+Set `AWS_REGION`, `AWS_S3_BUCKET`, and `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (on EC2 an instance role works instead). `S3_PUBLIC_URL` optionally puts a CDN in front of public images.
 
-Uploads (Aadhaar, PAN, passport photo; JPEG/PNG/WebP up to 5MB) are buffered in memory, pushed to the bucket, and their public URL is stored on the provider. The app boots without these variables; only uploads fail, with `400 File upload failed: …`.
+Key layout (see `src/storage/paths.ts`):
+
+```
+services/<service>/cover-<ts>.jpg                    public
+services/<service>/<subservice>/image-<ts>.jpg       public
+profiles/<name>-<id8>/photo/passport-<ts>.jpg        public
+profiles/<name>-<id8>/kyc/aadhaar|pan-<ts>.jpg       private (signed URL for the admin)
+profiles/<name>-<id8>/documents/<doc>-<ts>.jpg       private (signed URL for the admin)
+bookings/<bookingId>/issue|after/<ts>.jpg            public
+```
+
+The bucket policy must grant public `s3:GetObject` on `services/*`, `bookings/*` and `profiles/*/photo/*` only. Uploads are JPEG/PNG/WebP up to 5MB, buffered in memory, then pushed to S3. Public images store their URL; private ones store the S3 key, which the API turns into a 1-hour signed URL on read. The app boots without these variables; only uploads fail.
 
 ## Coupons, payments and booking tracking
 
@@ -58,7 +68,7 @@ src/
   bootstrap.ts           middleware stack (same order as src/app.js) + global filter
   common/                errors, error handler, guards, logger, validation helpers
   prisma/                global PrismaService
-  storage/               storage.client.ts (Supabase + multer), StorageService, upload interceptor
+  storage/               storage.client.ts (S3 + multer), paths.ts (key layout), StorageService, upload interceptor
   <feature>/             controller + service + module per original router (auth, user, address, ...)
 prisma/schema.prisma     Postgres schema (Mongo mapping explained inline)
 scripts/                 Mongo -> Postgres migration

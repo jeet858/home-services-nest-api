@@ -16,7 +16,15 @@ type Purpose = 'customer' | 'provider';
 // Local testing only: OTP_DEV_ECHO=true returns the code in the response instead of needing SMS.
 const devEcho = () => process.env.OTP_DEV_ECHO === 'true' && process.env.NODE_ENV !== 'production';
 
-const cleanPhone = (phoneNumber: unknown) => {
+// Test/review logins: numbers in TEST_OTP_PHONES (comma-separated) always get TEST_OTP_CODE and no SMS.
+// Off unless both are set.
+const testOtpFor = (phone: string) => {
+  const code = process.env.TEST_OTP_CODE?.trim();
+  const phones = (process.env.TEST_OTP_PHONES ?? '').split(',').map((p) => p.trim()).filter(Boolean);
+  return code && phones.includes(phone) ? code : null;
+};
+
+const cleanPhone =(phoneNumber: unknown) => {
   if (!phoneNumber) throw new ValidationError('Phone number is required');
   const cleaned = String(phoneNumber).replace(/\D/g, '').slice(-10);
   if (cleaned.length !== 10) throw new ValidationError('Phone number must be 10 digits');
@@ -46,9 +54,15 @@ export class AuthService {
 
   /** Replaces any previous code for this number and purpose, then texts it. */
   private async issueOtp(phone: string, purpose: Purpose) {
-    const otp = generateOTP();
+    const testOtp = testOtpFor(phone);
+    const otp = testOtp ?? generateOTP();
     await this.prisma.otp.deleteMany({ where: { phoneNumber: phone, purpose } });
     await this.prisma.otp.create({ data: { phoneNumber: phone, otp, purpose, expiresAt: new Date(Date.now() + OTP_TTL_MS) } });
+
+    if (testOtp) {
+      logger.warn('Test number: fixed OTP issued, SMS skipped', { phoneNumber: phone, purpose });
+      return {};
+    }
 
     if (devEcho()) {
       logger.warn('OTP_DEV_ECHO is on: SMS skipped', { phoneNumber: phone, purpose });
