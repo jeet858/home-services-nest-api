@@ -2,7 +2,8 @@
  * End-to-end check of the partner flow against a running API and a LOCAL database:
  * visit-charge booking -> auto-assign (expiry, reject, accept) -> trip -> service OTP ->
  * quote with extra tasks -> 3-round negotiation -> cash payment -> work -> completion -> earnings,
- * then a second booking paid online.
+ * then a second booking paid online, and two bookings with the visit charge chosen as cash
+ * (balance paid in cash; visit closed with no work).
  *
  *   API: NODE_ENV=development PAYMENT_MOCK=true OTP_DEV_ECHO=true DATABASE_URL=<local> npm start
  *   E2E_BASE_URL=http://localhost:5055 DATABASE_URL=<local> npx tsx scripts/e2e-quote-flow.ts
@@ -126,6 +127,37 @@ async function book(cust: string, addressId: string, items: { subserviceId: stri
     razorpaySignature: 'mock',
   });
   return res.data.booking.id as string;
+}
+
+async function bookCashVisit(cust: string, addressId: string, items: { subserviceId: string; qty: number }[]) {
+  const date = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const res = await call('POST', '/api/booking', cust, { items, addressId, date, time: '11:00', visitPaymentMethod: 'cash' });
+  return res.data.booking.id as string;
+}
+
+/** Whichever pro holds the offer accepts, arrives and passes the service OTP ("inspecting"). Returns their token. */
+async function reachInspection(pros: string[], cust: string, id: string) {
+  let pro = '';
+  let o: any = null;
+  for (const t of pros) {
+    const offer = (await call('GET', '/api/partner/offers/current', t)).data.offer;
+    if (offer?.booking.id === id) [pro, o] = [t, offer];
+  }
+  assert.ok(o, `no professional holds the offer for ${id}`);
+  await call('POST', `/api/partner/offers/${o.assignmentId}/accept`, pro);
+  await call('POST', `/api/partner/jobs/${id}/arrived`, pro);
+  const otp = (await call('GET', `/api/booking/my-bookings/${id}`, cust)).data.booking.serviceOtp;
+  await call('POST', `/api/partner/jobs/${id}/verify-otp`, pro, { otp });
+  return pro;
+}
+
+async function finishWork(pro: string, id: string) {
+  let j = (await call('POST', `/api/partner/jobs/${id}/start-work`, pro)).data;
+  for (const it of j.items.filter((i: any) => i.status === 'accepted')) {
+    await call('PATCH', `/api/partner/jobs/${id}/items/${it.id}/done`, pro, { done: true });
+  }
+  j = (await call('POST', `/api/partner/jobs/${id}/complete`, pro)).data;
+  assert.equal(j.status, 'completed');
 }
 
 async function main() {
@@ -295,6 +327,43 @@ async function main() {
   q = (await call('POST', `/api/booking/my-bookings/${id2}/pay/verify`, cust, { orderId: order.orderId, paymentId: 'pay_mock_x', signature: 'mock' })).data;
   assert.equal(q.paymentStatus, 'paid');
   ok('booking 2: accept-all, online order for ₹1,099, bad signature refused, paid');
+
+  // ---- Booking 3: visit charge in cash, balance in cash ----
+  await call('POST', '/api/booking', cust, { items: [{ subserviceId: sub['AC Service (Split)'].id, qty: 1 }], addressId: address.id, date: new Date(Date.now() + 864e5).toISOString().slice(0, 10), time: '11:00' }, 400);
+  const id3 = await bookCashVisit(cust, address.id, [{ subserviceId: sub['AC Service (Split)'].id, qty: 1 }]);
+  let b3 = await prisma.booking.findUniqueOrThrow({ where: { id: id3 }, include: { payments: true } });
+  assert.equal(b3.visitChargePaid, false);
+  assert.equal(b3.payments.length, 0);
+  await finishWork(p1, id2);
+  const pa = await reachInspection([p1, p2, p3], cust, id3);
+  await call('PUT', `/api/partner/jobs/${id3}/quote`, pa, {});
+  q = (await call('POST', `/api/booking/my-bookings/${id3}/quote/respond`, cust, { acceptAll: true })).data;
+  assert.equal(q.status, 'payment_pending');
+  assert.equal(q.totals.visitChargePaid, false);
+  assert.equal(q.totals.due, 599, 'unpaid visit charge stays in the balance');
+  await call('POST', `/api/booking/my-bookings/${id3}/pay/cash`, cust);
+  await call('POST', `/api/partner/jobs/${id3}/confirm-cash`, pa);
+  await finishWork(pa, id3);
+  b3 = await prisma.booking.findUniqueOrThrow({ where: { id: id3 }, include: { payments: true } });
+  assert.equal(b3.paymentStatus, 'paid');
+  assert.equal(b3.payments.reduce((s, p) => s + p.amount, 0), 599);
+  ok('booking 3: missing visit payment refused; cash visit booked unpaid; full ₹599 collected in cash');
+
+  // ---- Booking 4: visit charge in cash, closed with no work ----
+  const id4 = await bookCashVisit(cust, address.id, [{ subserviceId: sub['Gas Refill'].id, qty: 1 }]);
+  const pb = await reachInspection([p1, p2, p3], cust, id4);
+  const gasItem = (await call('GET', `/api/partner/jobs/${id4}`, pb)).data.items[0];
+  await call('PUT', `/api/partner/jobs/${id4}/quote`, pb, { items: [{ id: gasItem.id, required: false, reason: 'Gas level fine' }] });
+  const b4 = await prisma.booking.findUniqueOrThrow({ where: { id: id4 }, include: { payments: true } });
+  assert.equal(b4.status, 'completed');
+  assert.equal(b4.paymentMethod, 'cash');
+  assert.equal(b4.agreedTotal, 99);
+  assert.equal(b4.payments.length, 1);
+  assert.deepEqual([b4.payments[0].kind, b4.payments[0].method, b4.payments[0].amount], ['visit', 'cash', 99]);
+  const before = (pb === p3 ? earn.cashCollected : 0) + (pb === pa ? 599 : 0);
+  const earn1 = (await call('GET', '/api/partner/earnings?period=week', pb)).data;
+  assert.equal(earn1.cashCollected, before + 99, 'cash collected includes the ₹99 cash visit');
+  ok(`booking 4: cash visit closed with no work; ₹99 recorded as cash; pro cash this week ₹${earn1.cashCollected}`);
 
   // ---- Inboxes ----
   const ci = (await call('GET', '/api/notifications', cust)).data;

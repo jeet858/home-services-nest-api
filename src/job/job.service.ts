@@ -432,22 +432,36 @@ export class JobService {
     if (subtotal === 0) {
       const pct = b.serviceProvider?.commission ?? 10;
       const { commissionAmount, providerEarning } = earnings(agreedTotal, pct, b.tip);
-      await this.prisma.booking.update({
-        where: { id: b.id },
-        data: {
-          status: 'completed',
-          completedAt: new Date(),
-          quoteApprovedAt: new Date(),
-          agreedTotal,
-          finalPrice: agreedTotal,
-          paymentStatus: 'paid',
-          commissionPct: pct,
-          commissionAmount,
-          providerEarning,
-        },
-      });
-      await this.notifyCustomer(b, 'visit_closed', 'Visit closed', `No tasks were agreed, so only the ₹${b.visitingCharge} visit charge applies.`);
-      await this.notifyProvider(b, 'visit_closed', 'Visit closed with no work', `You earn ₹${providerEarning} for the visit.`);
+      // Visit charge chosen as cash at booking: the professional collects it on the spot.
+      const cashVisit = !b.visitChargePaid;
+      const now = new Date();
+      await this.prisma.$transaction([
+        this.prisma.booking.update({
+          where: { id: b.id },
+          data: {
+            status: 'completed',
+            completedAt: now,
+            quoteApprovedAt: now,
+            agreedTotal,
+            finalPrice: agreedTotal,
+            paymentStatus: 'paid',
+            commissionPct: pct,
+            commissionAmount,
+            providerEarning,
+            ...(cashVisit ? { paymentMethod: 'cash' as const, cashConfirmedAt: now } : {}),
+          },
+        }),
+        ...(cashVisit
+          ? [this.prisma.payment.create({ data: { bookingId: b.id, userId: b.userId, kind: 'visit', method: 'cash', amount: b.visitingCharge, status: 'paid', paidAt: now } })]
+          : []),
+      ]);
+      if (cashVisit) {
+        await this.notifyCustomer(b, 'visit_closed', 'Visit closed', `No tasks were agreed. Pay the ₹${b.visitingCharge} visit charge in cash to ${this.proName(b)}.`);
+        await this.notifyProvider(b, 'visit_closed', 'Visit closed with no work', `Collect the ₹${b.visitingCharge} visit charge in cash. You earn ₹${providerEarning} for the visit.`);
+      } else {
+        await this.notifyCustomer(b, 'visit_closed', 'Visit closed', `No tasks were agreed, so only the ₹${b.visitingCharge} visit charge applies.`);
+        await this.notifyProvider(b, 'visit_closed', 'Visit closed with no work', `You earn ₹${providerEarning} for the visit.`);
+      }
       return true;
     }
 

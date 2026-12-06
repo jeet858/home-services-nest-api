@@ -387,12 +387,18 @@ export class BookingService {
       couponCode = result.coupon.code;
     }
 
-    // The visit charge must be a verified, unused order from POST /api/payments/order { kind: 'visit' }.
+    // Online: the visit charge must be a verified, unused order from POST /api/payments/order { kind: 'visit' }.
+    // Cash: nothing is paid now; the visit charge stays in the balance the professional collects.
+    const visitInCash = body.visitPaymentMethod === 'cash';
     const { razorpayOrderId, razorpayPaymentId, razorpaySignature } = body;
-    const visit = await this.prisma.payment.findFirst({ where: { razorpayOrderId: String(razorpayOrderId ?? ''), userId, kind: 'visit' } });
-    if (!visit) throw new ValidationError('Pay the visit charge to confirm the booking');
-    if (visit.bookingId) throw new ValidationError('This payment is already linked to a booking');
-    this.paymentService.verify(razorpayOrderId, razorpayPaymentId, razorpaySignature);
+    let visit: { id: string } | null = null;
+    if (!visitInCash) {
+      const found = await this.prisma.payment.findFirst({ where: { razorpayOrderId: String(razorpayOrderId ?? ''), userId, kind: 'visit' } });
+      if (!found) throw new ValidationError('Pay the visit charge to confirm the booking');
+      if (found.bookingId) throw new ValidationError('This payment is already linked to a booking');
+      this.paymentService.verify(razorpayOrderId, razorpayPaymentId, razorpaySignature);
+      visit = found;
+    }
 
     const booking = await this.prisma.$transaction(async (tx) => {
       const created = await tx.booking.create({
@@ -408,7 +414,8 @@ export class BookingService {
           discount,
           couponCode,
           visitingCharge: VISIT_CHARGE,
-          visitChargePaid: true,
+          visitChargePaid: !visitInCash,
+          // How the balance is paid is chosen after the quote (chooseCash / online), so keep the default here.
           paymentMethod: 'online',
           paymentStatus: 'pending',
           serviceOtp: String(randomInt(1000, 10000)),
@@ -423,14 +430,16 @@ export class BookingService {
         },
         include: { ...EDIT_INCLUDE, items: true, user: { select: { name: true, email: true, phoneNumber: true } } },
       });
-      await tx.payment.update({
-        where: { id: visit.id },
-        data: { bookingId: created.id, status: 'paid', razorpayPaymentId: String(razorpayPaymentId), paidAt: new Date() },
-      });
+      if (visit) {
+        await tx.payment.update({
+          where: { id: visit.id },
+          data: { bookingId: created.id, status: 'paid', razorpayPaymentId: String(razorpayPaymentId), paidAt: new Date() },
+        });
+      }
       return created;
     });
 
-    logger.info('User: Booking created (quote flow)', { bookingId: booking.id, userId, estimate });
+    logger.info('User: Booking created (quote flow)', { bookingId: booking.id, userId, estimate, visitInCash });
     void this.emailService.sendBookingCreated(booking as any);
     await this.assignments.assignNext(booking.id);
 
